@@ -191,7 +191,7 @@ impl ProviderAdapter for GoogleAdapter {
         // Google streaming — translate request and add alt=sse
         let body = self.translate_request(req, model_id);
         self.base
-            .client
+            .stream_client
             .post(self.base.url(&format!(
                 "/v1/models/{}:streamGenerateContent?alt=sse",
                 self.base.model_id

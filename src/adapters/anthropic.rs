@@ -89,7 +89,7 @@ impl ProviderAdapter for AnthropicAdapter {
     ) -> Result<reqwest::Response, reqwest::Error> {
         let body = self.translate_request(req, &self.base.model_id);
         self.base
-            .client
+            .stream_client
             .post(self.base.url("/v1/messages"))
             .header("x-api-key", self.base.auth_header())
             .header("anthropic-version", "2023-06-01")
