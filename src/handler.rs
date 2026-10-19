@@ -1224,11 +1224,15 @@ async fn responses_stream_response(
         let mut current_tool_id = String::new();
         let mut current_tool_name = String::new();
         let mut current_tool_args = String::new();
+        let mut usage: (u32, u32) = (0, 0);
 
         let mut pinned = std::pin::pin!(stream);
         while let Some(chunk_result) = pinned.next().await {
             match chunk_result {
                 Ok(event_str) => {
+                    if let Some((input, output)) = responses::extract_usage_from_upstream(&event_str) {
+                        usage = (input, output);
+                    }
                     // Check for tool call deltas from upstream.
                     let tool_delta: Option<(String, String, String)> = responses::extract_tool_call_delta_from_upstream(&event_str);
                     if let Some((id, name, args_delta)) = tool_delta {
@@ -1334,6 +1338,13 @@ async fn responses_stream_response(
         }
         final_resp.output = output_items;
         final_resp.status = Some("completed".to_string());
+        final_resp.usage = responses::ResponsesUsage {
+            input_tokens: usage.0,
+            output_tokens: usage.1,
+            total_tokens: usage.0 + usage.1,
+            input_tokens_details: None,
+            output_tokens_details: None,
+        };
 
         yield Ok(responses::stream_event_completed(&final_resp));
     };

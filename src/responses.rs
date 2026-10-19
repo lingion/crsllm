@@ -944,6 +944,53 @@ pub fn is_stream_done(event: &str) -> bool {
             && event.contains("\"stop_reason\"")
 }
 
+/// Extract token usage from an upstream SSE event, if it carries any.
+/// Covers OpenAI stream chunks (`usage` top-level, requires `stream_options.
+/// include_usage` on the request) and Anthropic events (`usage` at top level
+/// or nested in `message.usage` on `message_start`). Returns
+/// `Some((input_tokens, output_tokens))`; either side may be 0 when the
+/// provider omits it.
+pub fn extract_usage_from_upstream(event: &str) -> Option<(u32, u32)> {
+    for line in event.lines() {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        let mut found: Option<(u32, u32)> = None;
+        for usage in [
+            val.get("usage"),
+            val.get("message").and_then(|m| m.get("usage")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let input = usage
+                .get("input_tokens")
+                .or_else(|| usage.get("prompt_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let output = usage
+                .get("output_tokens")
+                .or_else(|| usage.get("completion_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            if input > 0 || output > 0 {
+                found = Some((input, output));
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1156,6 +1203,37 @@ mod tests {
         assert!(is_stream_done("data: [DONE]\n\n"));
         assert!(is_stream_done("data: {\"type\":\"message_stop\"}\n\n"));
         assert!(!is_stream_done("data: {\"type\":\"content_block_delta\"}\n\n"));
+    }
+
+    #[test]
+    fn test_extract_usage_from_upstream() {
+        // OpenAI terminal usage chunk (prompt/completion naming).
+        assert_eq!(
+            extract_usage_from_upstream(
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\n"
+            ),
+            Some((11, 7))
+        );
+        // Anthropic message_start: usage nested under `message`.
+        assert_eq!(
+            extract_usage_from_upstream(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":67,\"output_tokens\":2}}}\n\n"
+            ),
+            Some((67, 2))
+        );
+        // Anthropic message_delta: top-level usage.
+        assert_eq!(
+            extract_usage_from_upstream(
+                "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":120}}\n\n"
+            ),
+            Some((0, 120))
+        );
+        // No usage → None.
+        assert_eq!(
+            extract_usage_from_upstream("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"),
+            None
+        );
+        assert_eq!(extract_usage_from_upstream("data: [DONE]\n\n"), None);
     }
 
     #[test]
