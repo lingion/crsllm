@@ -198,6 +198,9 @@ impl ProviderAdapter for OpenAIAdapter {
     ) -> Result<reqwest::Response, reqwest::Error> {
         let mut body = self.translate_request(req, model_id);
         body["stream"] = json!(true);
+        // Ask OpenAI-compatible upstreams to append a final usage chunk;
+        // without it most providers omit token counts from streams entirely.
+        body["stream_options"] = json!({"include_usage": true});
 
         self.base
             .client
