@@ -220,22 +220,31 @@ claude
 
 ### OpenAI Codex CLI
 
-`~/.codex/config.toml`:
+Codex (v0.128+) speaks **only** the Responses API — `wire_api = "chat"` was
+removed — which the gateway serves at `/v1/responses`. In `~/.codex/config.toml`,
+`model` / `model_provider` are top-level keys and the provider must declare the
+wire protocol:
 
 ```toml
+model = "claude-opus-8-9-6-4"        # any gateway model group / routed model
+model_provider = "crsllm"
+
 [model_providers.crsllm]
 name = "CRSLLM gateway"
+wire_api = "responses"
 base_url = "http://127.0.0.1:3002/v1"
 env_key = "CRSLLM_API_KEY"
-
-[defaults]
-model_provider = "crsllm"
 ```
 
 ```bash
 export CRSLLM_API_KEY="crsllm-x…-…"
 codex
 ```
+
+The model name must match a gateway group **after normalization** (lowercase,
+`.` → `-`, so `Qwen3.8-Flash` → `qwen3-8-flash`); the console's Groups tab lists
+every live name. If a local proxy (Clash/VPN) intercepts loopback traffic, export
+`NO_PROXY=127.0.0.1,localhost`.
 
 Any OpenAI/Anthropic-compatible client works the same way: point its `base_url` at the gateway and use a console-created key.
 
