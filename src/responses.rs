@@ -620,21 +620,45 @@ pub fn from_anthropic(
 // ─── Streaming: Anthropic SSE → Responses API SSE ────────────────────────────
 
 /// Generate the initial `response.created` SSE event.
-pub fn stream_event_created(resp: &ResponsesResponse) -> String {
+/// Format one Responses SSE event. Codex (and the OpenAI wire contract)
+/// deserializes each `data:` payload by its `type` discriminator — the field
+/// must be inside the JSON, not only in the SSE `event:` line, or strict
+/// clients treat the stream as closed and reconnect forever.
+fn sse_event(name: &str, mut payload: Value) -> String {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("type".to_string(), json!(name));
+    }
     format!(
-        "event: response.created\ndata: {}\n\n",
-        serde_json::to_string(resp).unwrap_or_else(|_| "{}".to_string())
+        "event: {}\ndata: {}\n\n",
+        name,
+        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
     )
+}
+
+/// The four lifecycle events (`created`/`in_progress`/`completed`/`failed`)
+/// wrap the response object under a `response` key per the OpenAI wire
+/// contract; Codex only recognizes `response.completed` in this envelope and
+/// treats a flat payload as "stream closed before completion".
+fn envelope_event(name: &str, resp: &ResponsesResponse) -> String {
+    let mut v = resp.clone();
+    v.status = Some(match name {
+        "response.created" | "response.in_progress" => "in_progress",
+        "response.completed" => "completed",
+        _ => "failed",
+    }.to_string());
+    sse_event(
+        name,
+        json!({ "response": serde_json::to_value(&v).unwrap_or_else(|_| json!({})) }),
+    )
+}
+
+pub fn stream_event_created(resp: &ResponsesResponse) -> String {
+    envelope_event("response.created", resp)
 }
 
 /// Generate the `response.in_progress` SSE event.
 pub fn stream_event_in_progress(resp: &ResponsesResponse) -> String {
-    let mut in_progress = resp.clone();
-    in_progress.status = Some("in_progress".to_string());
-    format!(
-        "event: response.in_progress\ndata: {}\n\n",
-        serde_json::to_string(&in_progress).unwrap_or_else(|_| "{}".to_string())
-    )
+    envelope_event("response.in_progress", resp)
 }
 
 /// Generate `response.output_item.added` for a message item.
@@ -646,13 +670,9 @@ pub fn stream_event_output_item_added(msg_id: &str, role: &str) -> String {
         "content": [],
         "status": "in_progress"
     });
-    format!(
-        "event: response.output_item.added\ndata: {}\n\n",
-        serde_json::to_string(&json!({
-            "output_index": 0,
-            "item": item
-        }))
-        .unwrap_or_else(|_| "{}".to_string())
+    sse_event(
+        "response.output_item.added",
+        json!({ "output_index": 0, "item": item }),
     )
 }
 
@@ -663,45 +683,29 @@ pub fn stream_event_content_part_added(_msg_id: &str) -> String {
         "text": "",
         "annotations": []
     });
-    format!(
-        "event: response.content_part.added\ndata: {}\n\n",
-        serde_json::to_string(&json!({
-            "output_index": 0,
-            "content_index": 0,
-            "part": part
-        }))
-        .unwrap_or_else(|_| "{}".to_string())
+    sse_event(
+        "response.content_part.added",
+        json!({ "output_index": 0, "content_index": 0, "part": part }),
     )
 }
 
 /// Generate `response.output_text.delta` for a text chunk.
 pub fn stream_event_text_delta(delta: &str) -> String {
-    format!(
-        "event: response.output_text.delta\ndata: {}\n\n",
-        serde_json::to_string(&json!({
-            "output_index": 0,
-            "content_index": 0,
-            "delta": delta
-        }))
-        .unwrap_or_else(|_| "{}".to_string())
+    sse_event(
+        "response.output_text.delta",
+        json!({ "output_index": 0, "content_index": 0, "delta": delta }),
     )
 }
 
 /// Generate `response.output_text.done` when text is complete.
 pub fn stream_event_text_done(_msg_id: &str, full_text: &str) -> String {
-    let part = json!({
-        "type": "output_text",
-        "text": full_text,
-        "annotations": []
-    });
-    format!(
-        "event: response.output_text.done\ndata: {}\n\n",
-        serde_json::to_string(&json!({
+    sse_event(
+        "response.output_text.done",
+        json!({
             "output_index": 0,
             "content_index": 0,
-            "part": part
-        }))
-        .unwrap_or_else(|_| "{}".to_string())
+            "text": full_text,
+        }),
     )
 }
 
@@ -712,14 +716,9 @@ pub fn stream_event_content_part_done(_msg_id: &str, full_text: &str) -> String 
         "text": full_text,
         "annotations": []
     });
-    format!(
-        "event: response.content_part.done\ndata: {}\n\n",
-        serde_json::to_string(&json!({
-            "output_index": 0,
-            "content_index": 0,
-            "part": part
-        }))
-        .unwrap_or_else(|_| "{}".to_string())
+    sse_event(
+        "response.content_part.done",
+        json!({ "output_index": 0, "content_index": 0, "part": part }),
     )
 }
 
@@ -732,58 +731,39 @@ pub fn stream_event_output_item_done(msg_id: &str, full_text: &str) -> String {
         "content": [{"type": "output_text", "text": full_text, "annotations": []}],
         "status": "completed"
     });
-    format!(
-        "event: response.output_item.done\ndata: {}\n\n",
-        serde_json::to_string(&json!({
-            "output_index": 0,
-            "item": item
-        }))
-        .unwrap_or_else(|_| "{}".to_string())
+    sse_event(
+        "response.output_item.done",
+        json!({ "output_index": 0, "item": item }),
     )
 }
 
 /// Generate `response.function_call_arguments.delta` for tool call args streaming.
 pub fn stream_event_function_call_args_delta(call_id: &str, _name: &str, delta: &str) -> String {
-    format!(
-        "event: response.function_call_arguments.delta\ndata: {}\n\n",
-        serde_json::to_string(&json!({
+    sse_event(
+        "response.function_call_arguments.delta",
+        json!({
             "output_index": 0,
             "item_id": format!("fc_{}", call_id),
             "delta": delta
-        }))
-        .unwrap_or_else(|_| "{}".to_string())
+        }),
     )
 }
 
 /// Generate `response.function_call_arguments.done` for a completed tool call.
 pub fn stream_event_function_call_args_done(call_id: &str, name: &str, arguments: &str) -> String {
-    let item = json!({
-        "type": "function_call",
-        "id": format!("fc_{}", call_id),
-        "call_id": call_id,
-        "name": name,
-        "arguments": arguments,
-        "status": "completed"
-    });
-    format!(
-        "event: response.function_call_arguments.done\ndata: {}\n\n",
-        serde_json::to_string(&json!({
+    sse_event(
+        "response.function_call_arguments.done",
+        json!({
             "output_index": 0,
             "item_id": format!("fc_{}", call_id),
-            "item": item
-        }))
-        .unwrap_or_else(|_| "{}".to_string())
+            "arguments": arguments,
+        }),
     )
 }
 
 /// Generate the final `response.completed` SSE event.
 pub fn stream_event_completed(resp: &ResponsesResponse) -> String {
-    let mut completed = resp.clone();
-    completed.status = Some("completed".to_string());
-    format!(
-        "event: response.completed\ndata: {}\n\n",
-        serde_json::to_string(&completed).unwrap_or_else(|_| "{}".to_string())
-    )
+    envelope_event("response.completed", resp)
 }
 
 /// Generate a `response.failed` SSE event.
@@ -804,10 +784,7 @@ pub fn stream_event_failed(error_message: &str) -> String {
             "message": error_message
         }
     });
-    format!(
-        "event: response.failed\ndata: {}\n\n",
-        serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
-    )
+    sse_event("response.failed", json!({ "response": resp }))
 }
 
 // ─── SSE event parsing from upstream providers ───────────────────────────────
@@ -1281,6 +1258,94 @@ mod tests {
 
         let completed = stream_event_completed(&resp);
         assert!(completed.contains("event: response.completed"));
+    }
+
+    /// Codex deserializes each event's data JSON by its `type` discriminator
+    /// field. If any event lacks it, strict clients treat the stream as
+    /// prematurely closed and retry forever — this locks the invariant.
+    #[test]
+    fn test_all_stream_events_carry_type_discriminator() {
+        let resp = ResponsesResponse {
+            id: "resp_t".into(), object: "response".into(), created_at: 1,
+            model: "m".into(), output: vec![],
+            usage: ResponsesUsage { input_tokens: 0, output_tokens: 0, total_tokens: 0,
+                input_tokens_details: None, output_tokens_details: None },
+            status: Some("in_progress".into()), error: None, incomplete_details: None,
+            metadata: None, temperature: None, top_p: None, max_output_tokens: None,
+            previous_response_id: None, reasoning: None, text: None, tool_choice: None,
+            tools: None, parallel_tool_calls: None, user: None,
+        };
+        let events = vec![
+            stream_event_created(&resp),
+            stream_event_in_progress(&resp),
+            stream_event_output_item_added("msg_1", "assistant"),
+            stream_event_content_part_added("msg_1"),
+            stream_event_text_delta("x"),
+            stream_event_text_done("msg_1", "x"),
+            stream_event_content_part_done("msg_1", "x"),
+            stream_event_output_item_done("msg_1", "x"),
+            stream_event_function_call_args_delta("c1", "shell", "{}"),
+            stream_event_function_call_args_done("c1", "shell", "{}"),
+            stream_event_completed(&resp),
+            stream_event_failed("boom"),
+        ];
+        for ev in &events {
+            let mut name = None;
+            let mut payload = None;
+            for line in ev.lines() {
+                if let Some(n) = line.strip_prefix("event: ") {
+                    name = Some(n.to_string());
+                } else if let Some(d) = line.strip_prefix("data: ") {
+                    payload = Some(d.to_string());
+                }
+            }
+            let name = name.unwrap_or_else(|| panic!("malformed event: {ev:?}"));
+            let json_str = payload.unwrap_or_else(|| panic!("no data line in: {ev:?}"));
+            let parsed: Value = serde_json::from_str(&json_str)
+                .unwrap_or_else(|e| panic!("bad JSON in {name}: {e}\n{json_str}"));
+            assert_eq!(
+                parsed.get("type").and_then(|v| v.as_str()),
+                Some(name.as_str()),
+                "event {name} must carry matching type discriminator"
+            );
+        }
+    }
+
+    /// The four lifecycle events carry the response object under a `response`
+    /// envelope key (OpenAI wire contract). Codex fails to recognize a flat
+    /// completed event → "stream closed before response.completed" retry loop.
+    #[test]
+    fn test_lifecycle_events_use_response_envelope() {
+        let resp = ResponsesResponse {
+            id: "resp_t".into(), object: "response".into(), created_at: 1,
+            model: "m".into(), output: vec![],
+            usage: ResponsesUsage { input_tokens: 0, output_tokens: 0, total_tokens: 0,
+                input_tokens_details: None, output_tokens_details: None },
+            status: Some("in_progress".into()), error: None, incomplete_details: None,
+            metadata: None, temperature: None, top_p: None, max_output_tokens: None,
+            previous_response_id: None, reasoning: None, text: None, tool_choice: None,
+            tools: None, parallel_tool_calls: None, user: None,
+        };
+        for ev in [
+            stream_event_created(&resp),
+            stream_event_in_progress(&resp),
+            stream_event_completed(&resp),
+            stream_event_failed("boom"),
+        ] {
+            let data = ev.split("data: ").nth(1).expect("data line");
+            let parsed: Value = serde_json::from_str(data.trim_end_matches("\n\n")).unwrap();
+            assert!(
+                parsed.get("response").and_then(|r| r.get("id")).is_some(),
+                "lifecycle event must wrap the object under `response`: {ev}"
+            );
+        }
+        // Delta/content events must NOT be enveloped.
+        let d: Value = serde_json::from_str(
+            stream_event_text_delta("x").split("data: ").nth(1).unwrap().trim_end_matches("\n\n"),
+        )
+        .unwrap();
+        assert!(d.get("response").is_none());
+        assert_eq!(d["delta"], "x");
     }
 
     #[test]
