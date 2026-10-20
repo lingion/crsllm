@@ -1227,7 +1227,27 @@ async fn responses_stream_response(
         let mut usage: (u32, u32) = (0, 0);
 
         let mut pinned = std::pin::pin!(stream);
-        while let Some(chunk_result) = pinned.next().await {
+        // SSE keepalive: reasoning-heavy models (and in-group failover
+        // probing) can leave the *client-visible* event stream silent for
+        // 30s+ — upstream reasoning deltas are not translated to text
+        // events. Codex treats that idle window as a dead stream and
+        // reconnects in a loop. A standard SSE comment line (`:` prefix,
+        // ignored by every SSE parser, same trick OpenAI's own API uses)
+        // every 15s keeps the connection alive without faking events.
+        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await; // consume the immediate first tick
+        loop {
+            let chunk_result = match tokio::select! {
+                c = pinned.next() => c,
+                _ = keepalive.tick() => {
+                    yield Ok(": keepalive\n\n".to_string());
+                    continue;
+                }
+            } {
+                Some(c) => c,
+                None => break,
+            };
             match chunk_result {
                 Ok(event_str) => {
                     if let Some((input, output)) = responses::extract_usage_from_upstream(&event_str) {
