@@ -1009,6 +1009,11 @@ pub async fn anthropic_messages(
     headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Response {
+    // The Anthropic protocol signals streaming via `stream: true` in the
+    // request body (what every official SDK sends). Capture it before the
+    // payload is consumed by deserialization.
+    let body_stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
     // Parse the request as our unified internal format
     let req: crate::translator::AnthropicRequest = match serde_json::from_value::<crate::translator::AnthropicRequest>(payload) {
         Ok(r) => r,
@@ -1029,11 +1034,11 @@ pub async fn anthropic_messages(
 
     let model_group = req.model.clone();
 
-    // Check if client wants streaming
+    // Accept/x-crsllm-stream headers are legacy extras on top of body_stream.
     let accept = headers.get("accept").and_then(|v: &HeaderValue| v.to_str().ok()).unwrap_or("");
     let stream = headers.get("x-crsllm-stream").and_then(|v: &HeaderValue| v.to_str().ok());
 
-    if accept.contains("text/event-stream") || stream == Some("true") {
+    if body_stream || accept.contains("text/event-stream") || stream == Some("true") {
         stream_response(router, &req, &model_group).await
     } else {
         non_streaming_response(&router, &req, &model_group).await
