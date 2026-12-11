@@ -201,6 +201,31 @@ async fn messages_without_stream_stays_json() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
+// ─── SSE framing: CRLF upstreams must not defeat event splitting ────────────
+
+#[tokio::test]
+async fn messages_stream_handles_crlf_sse_framing() {
+    let crlf_stream = GOOD_STREAM.replace('\n', "\r\n");
+    // The mock never closes the connection: events must be framed and
+    // forwarded incrementally. A parser that only recognizes LF-LF finds no
+    // event boundary, hits the 1s TTFT timeout, and fails over with nothing.
+    let (url, hits, _bodies) = spawn_mock(StreamBehavior::ContentThenHang(crlf_stream), canned_chat_response("x")).await;
+    let router = gateway_with(vec![("p1", provider_config(&url))]);
+
+    let payload = json!({
+        "model": "test-group", "max_tokens": 64, "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = handler::anthropic_messages(axum::extract::State(router), HeaderMap::new(), Json(payload)).await;
+    let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    // With correct framing the stream succeeds on the first provider in ~ms.
+    // Broken framing falls through failover and ends with an error item.
+    assert!(text.contains("Hello"), "CRLF events must stream through, got: {}", text);
+    assert!(!text.contains("All streaming providers failed"), "CRLF stream must not exhaust the chain");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "must succeed on first provider, not retry");
+}
+
 // ─── failover: empty 200 stream must move to the next provider ──────────────
 
 #[tokio::test]

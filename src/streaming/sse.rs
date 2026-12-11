@@ -158,6 +158,11 @@ pub fn stream_with_fallback(
                 let mut substantive: u64 = 0;
                 let mut timed_out = false;
                 let mut instream_error = false;
+                // Terminal SSE event seen ([DONE] / message_stop), or clean
+                // EOF after content. Some upstreams hold the connection open
+                // after the terminal event; waiting for EOF there would hit
+                // the inactivity timeout and discard a completed stream.
+                let mut stream_done = false;
 
                 loop {
                     let budget = if ttft.is_none() {
@@ -201,10 +206,16 @@ pub fn stream_with_fallback(
                                         substantive += 1;
                                     }
                                     got_data = true;
+                                    if crate::responses::is_stream_done(&event_str) {
+                                        stream_done = true;
+                                    }
                                     yield Ok(event_str);
                                 }
                             }
                             if instream_error || (timed_out && substantive == 0) {
+                                break;
+                            }
+                            if stream_done && substantive > 0 {
                                 break;
                             }
                         }
@@ -245,30 +256,10 @@ pub fn stream_with_fallback(
                                 router.metrics().record_timeout(&provider_ref.provider);
                                 break;
                             }
-                            // Success: record this request's latency + speed.
-                            let total = attempt_start.elapsed();
-                            let ttft_val = ttft.unwrap_or(total);
-                            router.metrics().record_success(
-                                &provider_ref.provider,
-                                ttft_val,
-                                total,
-                                delta_events as u32,
-                            );
-                            router.metrics().log_request(crate::metrics::RequestLogEntry {
-                                ts_ms: std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as u64)
-                                    .unwrap_or(0),
-                                model: model_group_name.clone(),
-                                chain: attempted.clone(),
-                                result: "ok".to_string(),
-                                error: None,
-                                ttft_ms: Some(ttft_val.as_millis() as u64),
-                                total_ms: request_start.elapsed().as_millis() as u64,
-                                output_tokens: Some(delta_events),
-                                streaming: true,
-                            });
-                            return;
+                            // Clean EOF after real content: success, recorded
+                            // at the shared loop exit below.
+                            stream_done = true;
+                            break;
                         }
                         Err(_) => {
                             tracing::warn!(
@@ -282,6 +273,33 @@ pub fn stream_with_fallback(
                     }
                 }
 
+                if stream_done && substantive > 0 && !instream_error {
+                    // Success (terminal event or clean EOF after content):
+                    // record this request's latency + speed and stop the chain.
+                    let total = attempt_start.elapsed();
+                    let ttft_val = ttft.unwrap_or(total);
+                    router.metrics().record_success(
+                        &provider_ref.provider,
+                        ttft_val,
+                        total,
+                        delta_events as u32,
+                    );
+                    router.metrics().log_request(crate::metrics::RequestLogEntry {
+                        ts_ms: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0),
+                        model: model_group_name.clone(),
+                        chain: attempted.clone(),
+                        result: "ok".to_string(),
+                        error: None,
+                        ttft_ms: Some(ttft_val.as_millis() as u64),
+                        total_ms: request_start.elapsed().as_millis() as u64,
+                        output_tokens: Some(delta_events),
+                        streaming: true,
+                    });
+                    return;
+                }
                 if timed_out {
                     router.metrics().record_timeout(&provider_ref.provider);
                 }
@@ -362,13 +380,30 @@ fn is_instream_error(event: &str) -> bool {
 }
 
 /// Find the end index of a complete SSE event in the buffer.
-/// SSE events end with a blank line (\n\n).
+/// SSE events end with a blank line. Per the SSE spec a line terminator is
+/// CRLF, CR, or LF — so the blank line can be `\n\n`, `\r\n\r\n`, `\r\r`,
+/// or a mix. Returns the index of the last byte of the terminating blank
+/// line (the caller drains `..=idx`).
 fn find_sse_event_end(buffer: &[u8]) -> Option<usize> {
-    for i in 0..buffer.len() {
-        if buffer[i] == b'\n' {
-            if i + 1 < buffer.len() && buffer[i + 1] == b'\n' {
-                return Some(i + 1);
+    // Length of the line terminator starting at `pos`, if any.
+    fn term_len(buffer: &[u8], pos: usize) -> Option<usize> {
+        match buffer.get(pos) {
+            Some(b'\n') => Some(1),
+            Some(b'\r') => {
+                if buffer.get(pos + 1) == Some(&b'\n') { Some(2) } else { Some(1) }
             }
+            _ => None,
+        }
+    }
+    let mut i = 0;
+    while i < buffer.len() {
+        if let Some(first) = term_len(buffer, i) {
+            if let Some(second) = term_len(buffer, i + first) {
+                return Some(i + first + second - 1);
+            }
+            i += first;
+        } else {
+            i += 1;
         }
     }
     None
