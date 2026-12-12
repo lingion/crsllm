@@ -53,21 +53,34 @@ pub trait ProviderAdapter: Send + Sync {
 pub struct BaseAdapter {
     pub provider_name: &'static str,
     pub client: reqwest::Client,
+    /// Timeout-free twin used by `stream()`; see `BaseAdapter::new`.
+    pub stream_client: reqwest::Client,
     pub config: ProviderConfig,
     pub model_id: String,
 }
 
 impl BaseAdapter {
     pub fn new(provider_name: &'static str, config: ProviderConfig, model_id: String) -> Self {
-        let timeout = Duration::from_millis(config.read_timeout_ms);
+        // Non-streaming: bound the *whole* request by the configured total
+        // budget (not read_timeout — an 8s global cap kills legitimate
+        // multi-second generations).
         let client = reqwest::Client::builder()
-            .timeout(timeout)
+            .timeout(Duration::from_millis(config.total_timeout_ms))
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
             .build()
             .expect("Failed to build reqwest client");
+        // Streaming: NO request-wide timeout. reqwest's `.timeout()` covers
+        // body delivery, so a global cap severs any stream longer than it.
+        // Per-stage bounds live in the SSE loop instead (TTFT, inactivity,
+        // generation timeouts from the provider config).
+        let stream_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
+            .build()
+            .expect("Failed to build streaming reqwest client");
         Self {
             provider_name,
             client,
+            stream_client,
             config,
             model_id,
         }

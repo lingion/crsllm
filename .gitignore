@@ -19,3 +19,4 @@ config/*.discovered.toml
 /test_discover.rs
 /fix_auth.py
 web/dashboard-old.html
+/.cargo-home/

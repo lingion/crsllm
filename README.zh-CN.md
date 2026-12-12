@@ -219,22 +219,25 @@ claude
 
 ### OpenAI Codex CLI
 
-`~/.codex/config.toml`：
+Codex（v0.128+）**只**认 Responses API —— `wire_api = "chat"` 已被移除 —— 网关在 `/v1/responses` 提供该协议。`~/.codex/config.toml` 中 `model` / `model_provider` 是顶层键，provider 必须声明线路协议：
 
 ```toml
+model = "claude-opus-8-9-6-4"        # 任意网关模型组 / 路由模型
+model_provider = "crsllm"
+
 [model_providers.crsllm]
 name = "CRSLLM gateway"
+wire_api = "responses"
 base_url = "http://127.0.0.1:3002/v1"
 env_key = "CRSLLM_API_KEY"
-
-[defaults]
-model_provider = "crsllm"
 ```
 
 ```bash
 export CRSLLM_API_KEY="crsllm-x…-…"
 codex
 ```
+
+模型名需匹配**规范化后**的组名（全小写、`.` → `-`，如 `Qwen3.8-Flash` → `qwen3-8-flash`）；控制台「分组」页列出全部可用名。若本机代理（Clash/VPN）拦截回环流量，导出 `NO_PROXY=127.0.0.1,localhost`。
 
 任何 OpenAI / Anthropic 兼容客户端同理：把 `base_url` 指到网关，用控制台创建的 Key 即可。
 

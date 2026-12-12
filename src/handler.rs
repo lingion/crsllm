@@ -1009,6 +1009,11 @@ pub async fn anthropic_messages(
     headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Response {
+    // The Anthropic protocol signals streaming via `stream: true` in the
+    // request body (what every official SDK sends). Capture it before the
+    // payload is consumed by deserialization.
+    let body_stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
     // Parse the request as our unified internal format
     let req: crate::translator::AnthropicRequest = match serde_json::from_value::<crate::translator::AnthropicRequest>(payload) {
         Ok(r) => r,
@@ -1029,11 +1034,11 @@ pub async fn anthropic_messages(
 
     let model_group = req.model.clone();
 
-    // Check if client wants streaming
+    // Accept/x-crsllm-stream headers are legacy extras on top of body_stream.
     let accept = headers.get("accept").and_then(|v: &HeaderValue| v.to_str().ok()).unwrap_or("");
     let stream = headers.get("x-crsllm-stream").and_then(|v: &HeaderValue| v.to_str().ok());
 
-    if accept.contains("text/event-stream") || stream == Some("true") {
+    if body_stream || accept.contains("text/event-stream") || stream == Some("true") {
         stream_response(router, &req, &model_group).await
     } else {
         non_streaming_response(&router, &req, &model_group).await
@@ -1224,11 +1229,35 @@ async fn responses_stream_response(
         let mut current_tool_id = String::new();
         let mut current_tool_name = String::new();
         let mut current_tool_args = String::new();
+        let mut usage: (u32, u32) = (0, 0);
 
         let mut pinned = std::pin::pin!(stream);
-        while let Some(chunk_result) = pinned.next().await {
+        // SSE keepalive: reasoning-heavy models (and in-group failover
+        // probing) can leave the *client-visible* event stream silent for
+        // 30s+ — upstream reasoning deltas are not translated to text
+        // events. Codex treats that idle window as a dead stream and
+        // reconnects in a loop. A standard SSE comment line (`:` prefix,
+        // ignored by every SSE parser, same trick OpenAI's own API uses)
+        // every 15s keeps the connection alive without faking events.
+        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await; // consume the immediate first tick
+        loop {
+            let chunk_result = match tokio::select! {
+                c = pinned.next() => c,
+                _ = keepalive.tick() => {
+                    yield Ok(": keepalive\n\n".to_string());
+                    continue;
+                }
+            } {
+                Some(c) => c,
+                None => break,
+            };
             match chunk_result {
                 Ok(event_str) => {
+                    if let Some((input, output)) = responses::extract_usage_from_upstream(&event_str) {
+                        usage = (input, output);
+                    }
                     // Check for tool call deltas from upstream.
                     let tool_delta: Option<(String, String, String)> = responses::extract_tool_call_delta_from_upstream(&event_str);
                     if let Some((id, name, args_delta)) = tool_delta {
@@ -1334,6 +1363,13 @@ async fn responses_stream_response(
         }
         final_resp.output = output_items;
         final_resp.status = Some("completed".to_string());
+        final_resp.usage = responses::ResponsesUsage {
+            input_tokens: usage.0,
+            output_tokens: usage.1,
+            total_tokens: usage.0 + usage.1,
+            input_tokens_details: None,
+            output_tokens_details: None,
+        };
 
         yield Ok(responses::stream_event_completed(&final_resp));
     };
